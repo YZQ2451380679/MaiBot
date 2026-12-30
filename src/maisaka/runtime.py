@@ -197,6 +197,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._monitor_run_id = uuid.uuid4().hex
         self._internal_loop_task: Optional[asyncio.Task] = None
         self._message_turn_scheduled = False
+        self._cooling_message_id: Optional[str] = None
         self._deferred_message_turn_task: Optional[asyncio.Task[None]] = None
         self._fixed_message_debouncer = MessageDebouncer()
         self._message_debounce_was_enabled = False
@@ -1041,8 +1042,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._last_message_received_at = max(self._last_message_received_at, received_at)
         self._update_message_trigger_state(message)
         if not global_config.chat.reply_timing.delivery_cooldown_enabled:
-            self.delivery_cooldown.reset()
-        elif message.is_at and self.chat_stream.is_group_session:
+            if self.delivery_cooldown.failures:
+                self.delivery_cooldown.reset()
+        elif self._focus_group is None and message.is_at and not message.is_notify and self.chat_stream.is_group_session:
             self.delivery_cooldown.offer_probe()
         if self._focus_group is None:
             self._observe_message_debounce(message, received_at)
@@ -1058,7 +1060,9 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
             # Focus 统一维护处理进度，本聊天缓存仅用于查询原始消息。
             self._last_processed_index = len(self.message_cache)
             return
-        if not delivery_blocked(self):
+        # 记录当前批次最后一条消息到达时的判定，排队跨过截止时间也不补触发。
+        self._cooling_message_id = message.message_id if delivery_blocked(self) else None
+        if self._cooling_message_id is None:
             self._request_planner_interrupt_for_message(message)
         if self._running:
             self._schedule_message_turn()
@@ -1698,7 +1702,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
         self._mark_message_turn_unscheduled()
         self._cancel_deferred_message_turn_task()
         self._cancel_wait_timeout_task()
-        if seconds is not None and self._message_turn_scheduler.allows_timed_wakeup and not delivery_blocked(self):
+        if seconds is not None and self._message_turn_scheduler.allows_timed_wakeup:
             self._wait_timeout_task = asyncio.create_task(
                 self._schedule_wait_timeout(seconds=seconds, tool_call_id=tool_call_id)
             )
@@ -1724,7 +1728,7 @@ class MaisakaHeartFlowChatting(MaisakaRuntimeDisplayMixin):
                 return
             if self._pending_wait_tool_call_id != tool_call_id:
                 return
-            if not self._message_turn_scheduler.allows_timed_wakeup or delivery_blocked(self):
+            if not self._message_turn_scheduler.allows_timed_wakeup:
                 return
 
             logger.debug(f"{self.log_prefix} Maisaka 等待已超时")

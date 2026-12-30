@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from time import monotonic
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from src.config.config import global_config
 from src.platform_io import DeliveryBatch, DeliveryStatus
@@ -31,29 +31,28 @@ class DeliveryCooldown:
     failures: int = 0
     delay: int = 0
     last_failure: float = 0.0
-    probe_used: bool = False
-    probe_pending: bool = False
+    _probe: Literal["available", "ready", "used"] = "available"
 
     def reset(self) -> None:
         self.failures = self.delay = 0
         self.last_failure = 0.0
-        self.probe_used = self.probe_pending = False
+        self._probe = "available"
 
-    def _elapsed(self) -> float:
-        elapsed = monotonic() - self.last_failure
-        if self.failures and elapsed >= FAILURE_EXPIRY_SECONDS:
-            self.reset()
-        if elapsed >= self.delay:
-            self.probe_pending = False
-        return elapsed
+    @property
+    def active(self) -> bool:
+        """试探只给当前回复一次机会，不解除定时唤醒限制。"""
+        return self.delay > 0 and monotonic() - self.last_failure < self.delay
 
     def record_failure(self) -> bool:
         """首次达到阈值才冷却。到期后的下一次失败直接增加退避，不重算阈值。"""
         timing = global_config.chat.reply_timing
-        elapsed = self._elapsed()
+        now = monotonic()
+        elapsed = now - self.last_failure
         if elapsed < self.delay:
             return True
-        self.last_failure = monotonic()
+        if elapsed >= FAILURE_EXPIRY_SECONDS:
+            self.reset()
+        self.last_failure = now
         self.failures += 1
         if not self.delay and self.failures < timing.delivery_failure_threshold:
             return False
@@ -61,23 +60,33 @@ class DeliveryCooldown:
             self.delay * 2 if self.delay else timing.delivery_cooldown_initial_seconds,
             timing.delivery_cooldown_max_seconds,
         )
-        self.probe_used = self.probe_pending = False
+        self._probe = "available"
         return True
 
-    def offer_probe(self) -> None:
+    @property
+    def can_probe(self) -> bool:
         """长冷却的后半段只允许一条新 @ 触发试探，不延长原截止时间。"""
-        elapsed = self._elapsed()
-        if self.delay >= PROBE_MIN_SECONDS and self.delay / 2 <= elapsed < self.delay and not self.probe_used:
-            self.probe_used = self.probe_pending = True
+        return (
+            self._probe == "available"
+            and self.delay >= PROBE_MIN_SECONDS
+            and self.delay / 2 <= monotonic() - self.last_failure < self.delay
+        )
+
+    def offer_probe(self) -> bool:
+        if not self.can_probe:
+            return False
+        self._probe = "ready"
+        return True
 
     def take_probe(self) -> bool:
-        pending = self.probe_pending
-        self.probe_pending = False
-        return pending
+        if self._probe != "ready":
+            return False
+        self._probe = "used"
+        return self.active
 
     @property
     def blocked(self) -> bool:
-        return self._elapsed() < self.delay and not self.probe_pending
+        return self.active and self._probe != "ready"
 
 
 def cooldown_for(runtime: "MaisakaHeartFlowChatting") -> Optional[DeliveryCooldown]:
@@ -86,6 +95,8 @@ def cooldown_for(runtime: "MaisakaHeartFlowChatting") -> Optional[DeliveryCooldo
     return runtime.delivery_cooldown
 
 
-def delivery_blocked(runtime: "MaisakaHeartFlowChatting") -> bool:
+def delivery_blocked(runtime: "MaisakaHeartFlowChatting", *, message_id: Optional[str] = None) -> bool:
     cooldown = cooldown_for(runtime)
-    return cooldown is not None and cooldown.blocked
+    return cooldown is not None and (
+        cooldown.blocked or (message_id is not None and message_id == runtime._cooling_message_id)
+    )

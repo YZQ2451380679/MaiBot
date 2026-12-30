@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
 from src.common.logger import get_logger
-from src.maisaka.delivery_cooldown import delivery_blocked
+from src.maisaka.delivery_cooldown import cooldown_for, delivery_blocked
 
 from .gates import TurnGateResult
 
@@ -33,7 +33,8 @@ class MessageTurnScheduler(ABC):
     @property
     def allows_timed_wakeup(self) -> bool:
         """是否允许定时器在没有新消息时唤醒 Planner。"""
-        return True
+        cooldown = cooldown_for(self._runtime)
+        return cooldown is None or not cooldown.active
 
     def accept_wait_timeout(self) -> bool:
         """有效的 wait 到期后，决定是否重新进入 Planner。"""

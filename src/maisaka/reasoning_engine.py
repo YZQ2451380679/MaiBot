@@ -1039,7 +1039,10 @@ class MaisakaReasoningEngine:
         )
         proactive_triggered = proactive_triggered or screen_trigger is not None
         silence_triggered = self._runtime._message_turn_scheduler.consume_silence_trigger()
-        cooling = delivery_blocked(self._runtime)
+        last_input_id = None
+        if message_triggered and self._runtime._has_pending_messages():
+            last_input_id = self._runtime.message_cache[-1].message_id
+        cooling = delivery_blocked(self._runtime, message_id=last_input_id)
         silent_reply_frequency = self._runtime._is_reply_frequency_silent() or cooling
 
         # 定时信号入队后，最后一轮可能才完成记账。
@@ -1366,7 +1369,8 @@ class MaisakaReasoningEngine:
                         else:
                             self._runtime._update_stage_status("空闲", "本轮处理结束")
                     if cooldown := cooldown_for(self._runtime):
-                        cooldown.probe_pending = False
+                        # Planner 可能选择等待，本轮未使用的试探资格不能留给后续回合。
+                        cooldown.take_probe()
                     self._runtime._message_turn_scheduler.finish_planner_turn()
         except asyncio.CancelledError:
             self._runtime._log_internal_loop_cancelled()
@@ -1394,6 +1398,7 @@ class MaisakaReasoningEngine:
     ) -> None:
         """频率静默、暂停或投递冷却时只消费消息和维护历史，不进入 Planner。"""
 
+        cooling = delivery_blocked(self._runtime, message_id=cached_messages[-1].message_id if cached_messages else None)
         self._runtime._clear_forced_turn_state()
         if proactive_triggered:
             self._runtime._consume_proactive_trigger_message()
@@ -1403,11 +1408,15 @@ class MaisakaReasoningEngine:
             cycle_detail,
             enable_compaction=False,
         )
-        self._runtime._enter_stop_state()
-        if delivery_blocked(self._runtime):
+        if cooling:
+            self._runtime._enter_stop_state(reset_wait_count=False)
             self._runtime._message_turn_scheduler.suppress_current_silence_check()
             silent_reason = "发送失败冷却中"
+            # 群聊在运行中不重复调度。维护历史时新到的消息仍要单独判定。
+            if self._runtime._has_pending_messages():
+                self._runtime._schedule_message_turn()
         else:
+            self._runtime._enter_stop_state()
             silent_reason = self._runtime.scene.silent_reason
         if self._runtime._running:
             self._runtime._update_stage_status("空闲", f"{silent_reason}，已静默接收消息")

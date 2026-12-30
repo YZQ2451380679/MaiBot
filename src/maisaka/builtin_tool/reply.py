@@ -531,7 +531,8 @@ async def execute_reply(
         )
         # 一次 reply 可拆为多段、每段可有多条路由，汇总后只记一次。
         if cooldown and not result.metadata.get("partial_delivery"):
-            if result.success:
+            # 仅有自编表情标签时工具也会成功返回，但并未投递。
+            if result.success and result.metadata.get("send_results"):
                 cooldown.reset()
             elif result.metadata.get("delivery_failed") and not probing and cooldown.record_failure():
                 result.metadata["pause_execution"] = True

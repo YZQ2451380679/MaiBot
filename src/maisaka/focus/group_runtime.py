@@ -328,7 +328,9 @@ class FocusGroupRuntime:
     ) -> None:
         if not self._remember(runtime.session_id, message.message_id):
             return
-        if delivery_blocked(runtime):
+        cooldown = cooldown_for(runtime)
+        group_mention = message.is_at and not message.is_notify and runtime.chat_stream.is_group_session
+        if cooldown and cooldown.active and not (group_mention and cooldown.can_probe):
             # 仅作背景，不生成待处理进度；恢复快照也不会重新唤醒整组。
             if history_message is not None:
                 self._pending.append(FocusContextEntry([history_message], {runtime.session_id}))
@@ -481,12 +483,25 @@ class FocusGroupRuntime:
                 wait_until=self._wait_until,
             )
 
-    def _take_pending_inputs(self) -> None:
-        """按登记顺序一次接入整组输入，成员不再维护另一份待处理队列。"""
+    def _take_pending_inputs(self) -> bool:
+        """按登记顺序接入整组输入，返回是否因本批 @ 需要更新回复目标。"""
+        probe_added = False
+        # 只有包含这条 @ 的快照能试探，不能让正在执行的旧批次借用新消息的资格。
+        if global_config.chat.reply_timing.delivery_cooldown_enabled:
+            for entry in self._pending:
+                if not entry.inputs:
+                    continue
+                for message in entry.messages:
+                    if not isinstance(message, SessionBackedMessage) or not message.original_message.is_at:
+                        continue
+                    member = self.members.get(message.original_message.session_id)
+                    if member and member.delivery_cooldown.offer_probe():
+                        probe_added = True
         self.entries.extend(self._pending)
         self._pending.clear()
         self.entries.extend(self._sent)
         self._sent.clear()
+        return probe_added
 
     def _build_entry_history_message(
         self,
@@ -710,14 +725,9 @@ class FocusGroupRuntime:
                 try:
                     await self._run_turn()
                 finally:
-                    for sid, runtime in self.members.items():
-                        cooldown = cooldown_for(runtime)
-                        if (
-                            cooldown
-                            and cooldown.probe_pending
-                            and not any(sid in entry.inputs for entry in self._pending)
-                        ):
-                            cooldown.probe_pending = False
+                    for runtime in self.members.values():
+                        if cooldown := cooldown_for(runtime):
+                            cooldown.take_probe()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -741,7 +751,8 @@ class FocusGroupRuntime:
             references = await self._build_references()
             # 整理参考信息期间到达的所有输入也接入本次请求；请求发出后使用固定快照。
             had_late_inputs = bool(self._pending or self._sent)
-            self._take_pending_inputs()
+            if self._take_pending_inputs():
+                await self.tools.refresh()
             if had_late_inputs:
                 await self._refresh_visual_placeholders()
             related = set(self.members)
@@ -1010,11 +1021,10 @@ class FocusGroupRuntime:
                 if delivery_blocked(runtime):
                     # 冷却已拦截该会话之后的回复，保留其他成员继续规划的机会。
                     cooling_reply = True
-                    for entry in self._pending:
-                        if runtime.session_id in entry.inputs:
-                            # 工具执行期间到达的输入仅保留上下文，不再单独唤醒。
-                            entry.sequence = 0
-                            entry.inputs.clear()
+                    for index_in_queue, entry in enumerate(self._pending):
+                        if entry.session_ids == {runtime.session_id} and entry.inputs:
+                            # 只把该会话的在途入站消息改作背景，不修改后台保存中的检查点条目。
+                            self._pending[index_in_queue] = FocusContextEntry(entry.messages, entry.session_ids)
                 else:
                     blocked_replies.add((runtime.session_id, call.func_name))
             elif pause_requested or (result.success and result.stop_after_execution):

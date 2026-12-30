@@ -9,7 +9,6 @@ import random
 import time
 
 from src.common.logger import get_logger
-from src.maisaka.delivery_cooldown import delivery_blocked
 from src.maisaka.turn_trigger.gates import TurnGateResult
 from src.maisaka.turn_trigger.messages import filter_external_messages, online_accounts_for
 from src.maisaka.turn_trigger.scheduler import MAX_INTERNAL_ROUNDS, MessageTurnScheduler
@@ -68,7 +67,7 @@ class GroupTurnScheduler(MessageTurnScheduler):
 
     @property
     def allows_timed_wakeup(self) -> bool:
-        return self._round_debt == 0 and not delivery_blocked(self._runtime)
+        return self._round_debt == 0 and super().allows_timed_wakeup
 
     def monitor_status(self, frequency: float) -> Dict[str, object]:
         """读取群聊查看状态，不触发抽签或更改定时器。"""

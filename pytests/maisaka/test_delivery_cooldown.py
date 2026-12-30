@@ -1,6 +1,7 @@
 """发送冷却不创建定时重试，消息仍进入上下文。"""
 
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, Mock
@@ -18,8 +19,9 @@ from src.llm_models.payload_content.context_item import ContextItemMeta, Context
 from src.maisaka import delivery_cooldown
 from src.maisaka.builtin_tool.reply import get_tool_spec
 from src.maisaka.chat_loop_service import ChatResponse
+from src.maisaka.context.messages import ReferenceMessage
 from src.maisaka.delivery_cooldown import DeliveryCooldown, counts_as_failure
-from src.maisaka.focus.context import FocusContextEntry
+from src.maisaka.focus.context import FocusCheckpointStore, FocusContextEntry
 from src.maisaka.focus.group_runtime import FocusGroupRuntime
 from src.maisaka.runtime import MaisakaHeartFlowChatting, chat_manager, focus_mode_manager
 from src.platform_io import DeliveryBatch, DeliveryReceipt, DeliveryStatus, RouteKey
@@ -142,6 +144,92 @@ async def test_silent_input_does_not_replay_or_clear_manual_pause(clock: Mock, m
 
 
 @pytest.mark.asyncio
+async def test_cooling_turn_reschedules_late_input(clock: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = _chat(monkeypatch, "A")
+    for _ in range(3):
+        chat.delivery_cooldown.record_failure()
+    chat._consecutive_wait_count = 2
+    await chat.register_message(_message("during"))
+    engine = chat._reasoning_engine
+    turn = await engine._prepare_turn_start_context(chat._internal_turn_queue.get_nowait())
+    assert turn.silent_reply_frequency
+
+    async def receive_while_trimming(*args, **kwargs) -> None:
+        clock.return_value += 31
+        await chat.register_message(_message("late"))
+
+    monkeypatch.setattr(engine, "_post_process_chat_history_after_cycle", receive_while_trimming)
+    await engine._handle_silent_turn(
+        cached_messages=turn.cached_messages, timeout_triggered=False, proactive_triggered=False
+    )
+    assert chat._internal_turn_queue.qsize() == 1
+    assert chat._consecutive_wait_count == 2
+    following = await engine._prepare_turn_start_context(chat._internal_turn_queue.get_nowait())
+    assert not following.silent_reply_frequency
+    assert [m.message_id for m in following.cached_messages] == ["late"]
+    chat._message_turn_scheduler.close()
+
+
+@pytest.mark.asyncio
+async def test_input_queued_before_expiry_stays_silent(clock: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = _chat(monkeypatch, "A")
+    for _ in range(3):
+        chat.delivery_cooldown.record_failure()
+    clock.return_value += 29
+    await chat.register_message(_message("before-expiry"))
+    clock.return_value += 2
+    turn = await chat._reasoning_engine._prepare_turn_start_context(chat._internal_turn_queue.get_nowait())
+    assert turn.silent_reply_frequency
+    assert chat.find_source_message_by_id("before-expiry") is not None
+
+
+@pytest.mark.asyncio
+async def test_probe_is_not_a_timer_wakeup(clock: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = _chat(monkeypatch, "A")
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_cooldown_initial_seconds", 120)
+    for _ in range(3):
+        chat.delivery_cooldown.record_failure()
+    clock.return_value += 60
+    await chat.register_message(_message("probe"))
+    assert not chat.delivery_cooldown.blocked
+    assert not chat._message_turn_scheduler.allows_timed_wakeup
+    clock.return_value += 60
+    assert chat._message_turn_scheduler.allows_timed_wakeup
+    assert not chat.delivery_cooldown.take_probe()
+
+
+@pytest.mark.asyncio
+async def test_focus_checkpoint_preserves_other_wait_and_silent_history(
+    clock: Mock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    group = FocusGroupRuntime("cooldown")
+    group._store = FocusCheckpointStore(group.scope_id, tmp_path)
+    monkeypatch.setattr(group, "_schedule_checkpoint", Mock())
+    monkeypatch.setattr(focus_mode_manager, "is_enabled_for_session", lambda *args, **kwargs: True)
+    monkeypatch.setattr(focus_mode_manager, "get_focus_scope_key", lambda sid: group.scope_id)
+    for sid in ("A", "B"):
+        chat = _chat(monkeypatch, sid)
+        chat._focus_group = group
+        group.members[sid] = chat
+    a = group.members["A"]
+    for _ in range(3):
+        a.delivery_cooldown.record_failure()
+    group.entries.append(
+        FocusContextEntry([ReferenceMessage(content="共享背景", timestamp=datetime.now())], {"A", "B"})
+    )
+    group._wait_session_id = "B"
+    group._wait_until = 1234
+    await a.register_message(_message("cooling"))
+    await group.checkpoint()
+    restored = FocusGroupRuntime(group.scope_id)
+    restored._store = group._store
+    assert await restored.restore() == {"A", "B"}
+    assert restored.entries[0].session_ids == {"A", "B"}
+    assert len(restored.history) == 2 and not restored.entries[-1].progress
+    assert (restored._wait_session_id, restored._wait_until) == ("B", 1234)
+
+
+@pytest.mark.asyncio
 async def test_focus_cooling_member_is_context_only(clock: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
     group = FocusGroupRuntime("cooldown")
     worker = Mock()
@@ -213,8 +301,11 @@ async def test_focus_cooling_member_is_context_only(clock: Mock, monkeypatch: py
     assert route.parameters_schema
     assert route.parameters_schema["properties"]["session_id"]["enum"] == ["A", "B", "C"]
 
-    async def rejected(*args):
+    checkpoint_entries = []
+
+    async def rejected(*args: object) -> ToolExecutionResult:
         await a.register_message(_message("late"))
+        checkpoint_entries.extend(group._pending)
         a.delivery_cooldown.record_failure()
         return ToolExecutionResult("reply", success=False, metadata={"pause_execution": True})
 
@@ -224,3 +315,30 @@ async def test_focus_cooling_member_is_context_only(clock: Mock, monkeypatch: py
     _, paused = await group._execute_tools(response, response.tool_calls, batch, group._generation)
     assert not paused and [invoke.await_count for invoke in invoked] == [1, 2, 2]
     assert a.delivery_cooldown.blocked and not group._pending[-1].progress
+    assert checkpoint_entries[-1].progress and "A" in checkpoint_entries[-1].inputs
+
+
+@pytest.mark.asyncio
+async def test_focus_probe_only_opens_for_snapshot_with_mention(clock: Mock, monkeypatch: pytest.MonkeyPatch) -> None:
+    group = FocusGroupRuntime("cooldown")
+    monkeypatch.setattr(group, "_ensure_worker", Mock())
+    monkeypatch.setattr(group, "_schedule_checkpoint", Mock())
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_cooldown_initial_seconds", 120)
+    chat = _chat(monkeypatch, "A")
+    chat._focus_group = group
+    group.members["A"] = chat
+    cooldown = chat.delivery_cooldown
+    for _ in range(3):
+        cooldown.record_failure()
+    await chat.register_message(_message("too-early"))
+    clock.return_value += 60
+    assert not group._take_pending_inputs()
+    assert cooldown.blocked
+    await chat.register_message(_message("probe"))
+    assert cooldown.blocked
+    assert group._take_pending_inputs()
+    assert not cooldown.blocked
+    assert cooldown.take_probe()
+    await chat.register_message(_message("duplicate"))
+    assert not group._take_pending_inputs()
+    assert cooldown.blocked and not group.entries[-1].progress

@@ -542,6 +542,11 @@ async def test_reply_keeps_delivered_segment_when_storage_fails(delivery: Simple
 @pytest.mark.parametrize("skip_post_process", [False, True])
 async def test_pure_label_reply_text_is_stripped_not_sent(monkeypatch, delivery, skip_post_process):
     """整条回复正文只是自编标签时在源头剥离：不发送、不进断句清理，也不报失败。"""
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_cooldown_enabled", True)
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_failure_threshold", 3)
+    delivery.runtime.delivery_cooldown = delivery_cooldown.DeliveryCooldown()
+    delivery.runtime.delivery_cooldown.record_failure()
+    delivery.runtime.delivery_cooldown.record_failure()
     monkeypatch.setattr(
         reply, "_invoke_before_post_process_hook",
         AsyncMock(return_value=("[表情包: 傲娇,捂耳]", {
@@ -564,6 +569,7 @@ async def test_pure_label_reply_text_is_stripped_not_sent(monkeypatch, delivery,
     assert result.structured_content["reply_segments"] == []
     assert result.metadata["send_results"] == []
     assert "表情包标签" in result.content
+    assert delivery.runtime.delivery_cooldown.failures == 2
 
 
 @pytest.mark.asyncio
