@@ -23,6 +23,7 @@ from src.core.tooling import (
 )
 from src.llm_models.payload_content.tool_option import ToolDefinitionInput
 from src.maisaka.builtin_tool import get_builtin_tool_visibility, is_builtin_tool_in_action_stage
+from src.maisaka.delivery_cooldown import delivery_blocked
 
 if TYPE_CHECKING:
     from src.maisaka.runtime import MaisakaHeartFlowChatting
@@ -101,10 +102,12 @@ class FocusToolRouter:
     def __init__(self, group: FocusGroupRuntime) -> None:
         self.group = group
         self.routes: Dict[str, FocusToolRoute] = {}
+        self._reply_route: Optional[str] = None
 
     async def refresh(self) -> List[ToolSpec]:
         """合并各会话的工具，保留权限差异与同名工具的来源身份。"""
         identities: Dict[ToolIdentity, str] = {}
+        reply_route = None
         routes: Dict[str, FocusToolRoute] = {}
         for session_id, runtime in list(self.group.members.items()):
             if not self.group.is_member_valid(runtime):
@@ -124,7 +127,14 @@ class FocusToolRouter:
                     spec = deepcopy(original)
                     spec.name = name
                     routes[name] = FocusToolRoute(spec, {})
+                if original.provider_name == "maisaka_builtin" and original.name == "reply":
+                    reply_route = name
+                    if delivery_blocked(runtime):
+                        continue
                 routes[name].variants[session_id] = original
+        self._reply_route = reply_route
+        if reply_route is not None and not routes[reply_route].variants:
+            del routes[reply_route]
         self.routes = routes
         for route in routes.values():
             variants = [routed_schema(spec, session_id) for session_id, spec in route.variants.items()]
@@ -244,6 +254,14 @@ class FocusToolRouter:
         runtime = self.group.members.get(session_id)
         if runtime is None or not self.group.is_member_valid(runtime):
             return failure(f"session_id={session_id} 不属于当前有效共享组，不能执行工具。")
+        if tool_name == self._reply_route and delivery_blocked(runtime):
+            result = ToolExecutionResult(
+                tool_name=tool_name,
+                success=False,
+                error_message="该会话发送失败冷却中，本次回复未执行。",
+                metadata={"session_id": session_id, "delivery_cooldown_skipped": True},
+            )
+            return invocation, result, None, None
         routes = self.routes
         route = routes.get(tool_name)
         original = route.variants.get(session_id) if route is not None else None

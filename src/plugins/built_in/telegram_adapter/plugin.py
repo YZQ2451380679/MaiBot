@@ -640,15 +640,16 @@ class TelegramAdapterPlugin(MaiBotPlugin):
     ) -> Dict[str, Any]:
         del route, metadata, kwargs
         if not self._ready or self._client is None:
-            return {"success": False, "error": "Telegram 网关尚未就绪"}
+            return {"success": False, "error": "Telegram 网关尚未就绪", "metadata": {"delivery_attempted": False}}
         try:
             chat_id = outbound_target(message)
         except Exception as exc:
-            return {"success": False, "error": str(exc)}
+            return {"success": False, "error": str(exc), "metadata": {"delivery_attempted": False}}
         self._remember_message_session(message)
         async with self._send_lock_for(chat_id):
             if not self._ready or self._client is None:
-                return {"success": False, "error": "Telegram 网关尚未就绪"}
+                return {"success": False, "error": "Telegram 网关尚未就绪", "metadata": {"delivery_attempted": False}}
+            attempted = False
             client = self._client
             account = self._account_id
             sent: List[str] = []
@@ -744,6 +745,7 @@ class TelegramAdapterPlugin(MaiBotPlugin):
                         body["message_thread_id"] = thread_id
                     if index == 0 and reply is not None:
                         body["reply_parameters"] = reply
+                    attempted = True
                     result = await client.call(method, body, upload)
                     results = result if method == "sendMediaGroup" else [result]
                     if not isinstance(results, list) or not results:
@@ -765,7 +767,14 @@ class TelegramAdapterPlugin(MaiBotPlugin):
                 if sent:
                     error = f"已发送 {len(sent)} 条后失败，不能整体重发: {error}"
                 self.ctx.logger.warning("Telegram 出站失败: %s", error)
-                return {"success": False, "error": error, "metadata": {"telegram_message_ids": sent}}
+                return {
+                    "success": False, "error": error,
+                    "metadata": {
+                        "telegram_message_ids": sent,
+                        "partial_delivery": bool(sent),
+                        "delivery_attempted": attempted,
+                    },
+                }
 
 
 def create_plugin() -> TelegramAdapterPlugin:

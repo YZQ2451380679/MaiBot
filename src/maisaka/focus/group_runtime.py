@@ -46,6 +46,7 @@ from src.maisaka.context.messages import (
 )
 from src.maisaka.context.planner_messages import build_planner_user_prefix_from_session_message
 from src.maisaka.context.post_processor import process_chat_history_after_cycle
+from src.maisaka.delivery_cooldown import cooldown_for, delivery_blocked
 from src.maisaka.display.stage_status_board import remove_stage_status, update_stage_status
 from src.maisaka.mode_policy import build_consecutive_wait_reminders
 from src.maisaka.monitor.events import emit_flow_step, emit_planner_snapshot, emit_session_start
@@ -327,6 +328,12 @@ class FocusGroupRuntime:
     ) -> None:
         if not self._remember(runtime.session_id, message.message_id):
             return
+        if delivery_blocked(runtime):
+            # 仅作背景，不生成待处理进度；恢复快照也不会重新唤醒整组。
+            if history_message is not None:
+                self._pending.append(FocusContextEntry([history_message], {runtime.session_id}))
+                self._schedule_checkpoint()
+            return
         if history_message is not None:
             self._queue_entry(runtime.session_id, history_message)
         if message.is_at and self._wait_until is not None:
@@ -387,6 +394,8 @@ class FocusGroupRuntime:
 
     def register_proactive(self, runtime: MaisakaHeartFlowChatting, trigger: SessionMessage) -> None:
         if not self._remember(runtime.session_id, "internal:" + trigger.message_id):
+            return
+        if delivery_blocked(runtime):
             return
         text = trigger.processed_plain_text
         if runtime._chat_history:
@@ -629,6 +638,7 @@ class FocusGroupRuntime:
             if any(
                 isinstance(message, SessionBackedMessage) and message.original_message.is_at
                 for entry in self._pending
+                if entry.sequence
                 for message in entry.messages
             ):
                 self._finish_wait("等待登记前已有尚未提交的 @ 消息")
@@ -688,7 +698,7 @@ class FocusGroupRuntime:
                     for sid, sequence in entry.progress.items()
                     if sid in self.members
                 )
-                if not self._pending and not restored_pending:
+                if not any(entry.sequence for entry in self._pending) and not restored_pending:
                     self._state = "stop"
                     self._publish_monitor_stage("空闲", "等待组内新消息")
                     for runtime in self.members.values():
@@ -697,7 +707,17 @@ class FocusGroupRuntime:
                     self._event.clear()
                     await self._event.wait()
                     continue
-                await self._run_turn()
+                try:
+                    await self._run_turn()
+                finally:
+                    for sid, runtime in self.members.items():
+                        cooldown = cooldown_for(runtime)
+                        if (
+                            cooldown
+                            and cooldown.probe_pending
+                            and not any(sid in entry.inputs for entry in self._pending)
+                        ):
+                            cooldown.probe_pending = False
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -857,6 +877,7 @@ class FocusGroupRuntime:
         paused = False
         # 同一内置工具在 Focus 中可能使用路由别名，按会话和本批的工具名识别重复回复。
         blocked_replies: Set[Tuple[str, str]] = set()
+        only_cooling_replies = bool(tool_calls)
         self._active_batch = batch
         self._post_messages = []
         call_turns = {
@@ -984,10 +1005,22 @@ class FocusGroupRuntime:
             item["tool_args"] = call_args
             monitor.append(item)
             pause_requested = result.metadata.get("pause_execution")
+            cooling_reply = result.metadata.get("delivery_cooldown_skipped", False)
             if pause_requested and is_failed_reply and runtime is not None:
-                blocked_replies.add((runtime.session_id, call.func_name))
+                if delivery_blocked(runtime):
+                    # 冷却已拦截该会话之后的回复，保留其他成员继续规划的机会。
+                    cooling_reply = True
+                    for entry in self._pending:
+                        if runtime.session_id in entry.inputs:
+                            # 工具执行期间到达的输入仅保留上下文，不再单独唤醒。
+                            entry.sequence = 0
+                            entry.inputs.clear()
+                else:
+                    blocked_replies.add((runtime.session_id, call.func_name))
             elif pause_requested or (result.success and result.stop_after_execution):
                 paused = True
+            if not cooling_reply:
+                only_cooling_replies = False
             next_call = tool_calls[index + 1].call_id if not paused and index + 1 < len(tool_calls) else ""
             await self._emit_response(
                 response,
@@ -1003,7 +1036,7 @@ class FocusGroupRuntime:
         self._active_batch = None
         self._post_messages = []
         # 投递受限时先完成其他会话已安排的调用，再结束回合，避免 Planner 立即重试。
-        return monitor, paused or bool(blocked_replies)
+        return monitor, paused or bool(blocked_replies) or only_cooling_replies
 
     async def _emit_response(
         self,

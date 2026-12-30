@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
 from src.common.logger import get_logger
+from src.maisaka.delivery_cooldown import delivery_blocked
 
 from .gates import TurnGateResult
 
@@ -77,6 +78,11 @@ class MessageTurnScheduler(ABC):
 
         pending_count = runtime._get_pending_message_count()
         if pending_count <= 0:
+            return
+
+        # 冷却时仍由原循环接收上下文和裁切历史，无需等概率查看或防抖。
+        if delivery_blocked(runtime):
+            runtime._enqueue_message_turn()
             return
 
         result = self._evaluate(pending_count)

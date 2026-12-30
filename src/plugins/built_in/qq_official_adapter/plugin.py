@@ -1992,7 +1992,8 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
     ) -> Dict[str, Any]:
         del route, metadata, kwargs
         if not self._ready:
-            return {"success": False, "error": "QQ 官方消息网关未就绪"}
+            return {"success": False, "error": "QQ 官方消息网关未就绪", "metadata": {"delivery_attempted": False}}
+        attempted = False
         sent_ids: List[str] = []
         try:
             # 统一 ID 反查回 OpenID 后才能调用官方 API
@@ -2060,6 +2061,7 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                 passive_fields = await self._claim_passive_fields(scene, passive_target, reply_to)
                 if not passive_fields:
                     passive_fields = self._proactive_fields()
+                attempted = True
                 result = await self._api_post(
                     f"{base_path}/messages", {**body, **reference_fields, **passive_fields}
                 )
@@ -2083,6 +2085,10 @@ class QQOfficialAdapterPlugin(MaiBotPlugin):
                     "failure_reason": exc.reason,
                     "partial_delivery": bool(sent_ids),
                 }
+            elif sent_ids:
+                failure["metadata"] = {"partial_delivery": True}
+            elif not attempted:
+                failure["metadata"] = {"delivery_attempted": False}
             return failure
 
     def _store_ref_idx(

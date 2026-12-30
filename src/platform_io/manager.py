@@ -765,6 +765,7 @@ class PlatformIOManager:
                         driver_id=driver.driver_id,
                         driver_kind=driver.descriptor.kind,
                         error=f"消息 {message.message_id} 正在驱动 {driver.driver_id} 中发送，请勿重复提交",
+                        metadata={"delivery_attempted": False},
                     )
                 )
                 continue

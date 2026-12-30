@@ -284,7 +284,7 @@ class AccountConnection:
     async def send_to_platform(self, message: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
         async with self.send_lock:
             if not self.ready or self.client is None or self.expired:
-                raise RuntimeError("微信网关尚未就绪")
+                return {"success": False, "error": "微信网关尚未就绪", "metadata": {"delivery_attempted": False}}
             target, parts = await asyncio.to_thread(outbound, message, self.client.max_bytes)
             if self.config.weixin.allowed_users and target not in self.config.weixin.allowed_users:
                 raise ValueError("目标用户不在允许列表")
@@ -295,6 +295,7 @@ class AccountConnection:
             if not context:
                 raise ValueError("没有该用户的会话凭证，请先从微信发送消息")
             sent = []
+            attempted = False
             try:
                 for kind, content in parts:
                     item = (
@@ -303,6 +304,7 @@ class AccountConnection:
                         else await self.client.upload_image(target, content)
                     )
                     identifier = secrets.token_hex(16)
+                    attempted = True
                     await self.client.send(target, context, [item], identifier)
                     sent.append(identifier)
             except APIError as exc:
@@ -310,7 +312,19 @@ class AccountConnection:
                     self.expired = True
                     self.ready = False
                     self.status = "微信登录已失效，请重新扫码"
-                raise RuntimeError(f"微信发送失败（错误码 {exc.code}），已发送 {len(sent)} 段；未自动重试") from exc
+                error = f"微信发送失败（错误码 {exc.code}），已发送 {len(sent)} 段；未自动重试"
+                if attempted and not sent:
+                    raise RuntimeError(error) from exc
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                raise RuntimeError(f"微信发送结果不确定，已确认 {len(sent)} 段；为避免重复不自动重试") from exc
-            return {"success": True, "external_message_id": sent[-1]}
+                error = f"微信发送结果不确定，已确认 {len(sent)} 段；为避免重复不自动重试"
+                if attempted and not sent:
+                    raise RuntimeError(error) from exc
+            except (ValueError, RuntimeError) as exc:
+                error = str(exc)
+            else:
+                return {"success": True, "external_message_id": sent[-1]}
+            return {
+                "success": False,
+                "error": error,
+                "metadata": {"partial_delivery": bool(sent), "delivery_attempted": attempted},
+            }

@@ -20,9 +20,10 @@ from src.common.data_models.message_component_data_model import (
     TextComponent,
 )
 from src.common.data_models.reply_generation_data_models import LLMCompletionResult, ReplyGenerationResult
+from src.config.config import global_config
 from src.llm_models.payload_content.context_item import FunctionCallOutputItem
 from src.llm_models.payload_content.tool_option import ToolCall
-from src.maisaka import reasoning_engine, reply_supplement
+from src.maisaka import delivery_cooldown, reasoning_engine, reply_supplement
 from src.maisaka.builtin_tool import reply
 from src.maisaka.builtin_tool.context import (
     BuiltinToolRuntimeContext,
@@ -433,6 +434,93 @@ async def test_qq_delivery_rejection_ends_only_the_current_reply_turn(
         assert "error_code" not in payload
         runtime._message_turn_scheduler.suppress_current_silence_check.assert_not_called()
         runtime._end_logical_turn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", ["adapter", "segment"])
+async def test_partial_delivery_preserves_backoff(monkeypatch: pytest.MonkeyPatch, delivery, partial: str) -> None:
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_cooldown_enabled", True)
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_failure_threshold", 3)
+    state = delivery_cooldown.DeliveryCooldown()
+    delivery.runtime.delivery_cooldown = state
+    state.record_failure()
+    key = RouteKey(platform="other", account_id="bot")
+
+    async def send(*, on_delivery_failure, **kwargs):
+        if partial == "segment" and delivery.send.await_count == 1:
+            return _sent_message("first")
+        receipt = DeliveryReceipt("id", key, DeliveryStatus.FAILED, metadata={"partial_delivery": partial == "adapter"})
+        on_delivery_failure(DeliveryBatch("id", key, [receipt]))
+
+    delivery.send.side_effect = send
+    segments = [
+        PostProcessedReplyMessage(sequence=MessageSequence([TextComponent(text)]))
+        for text in ("第一段", "第二段")
+    ]
+    monkeypatch.setattr(
+        BuiltinToolRuntimeContext, "post_process_reply_message_items_async", AsyncMock(return_value=segments)
+    )
+    result = await reply.execute_reply(
+        BuiltinToolRuntimeContext(Mock(), delivery.runtime), {"chat_anlyze": "回答问题", "msg_id": "incoming"},
+        call_id="partial", target_message=delivery.target,
+    )
+    assert result.metadata["partial_delivery"]
+    assert state.failures == 1 and not state.blocked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_succeeds", [True, False])
+async def test_one_probe_per_cooldown(monkeypatch: pytest.MonkeyPatch, delivery, probe_succeeds: bool) -> None:
+    """多路由失败只计一次，试探失败不移动原截止时间，成功恢复初始阈值。"""
+    now = Mock(return_value=1000)
+    monkeypatch.setattr(delivery_cooldown, "monotonic", now)
+    timing = global_config.chat.reply_timing
+    monkeypatch.setattr(timing, "delivery_cooldown_enabled", True)
+    monkeypatch.setattr(timing, "delivery_failure_threshold", 3)
+    monkeypatch.setattr(timing, "delivery_cooldown_initial_seconds", 120)
+    state = delivery_cooldown.DeliveryCooldown()
+    delivery.runtime.delivery_cooldown = state
+    key = RouteKey(platform="test", account_id="bot")
+
+    async def reject(*, on_delivery_failure, **kwargs):
+        receipts = [DeliveryReceipt("msg", key, DeliveryStatus.FAILED, error="timeout") for _ in range(2)]
+        on_delivery_failure(DeliveryBatch("msg", key, receipts))
+
+    async def attempt():
+        return await reply.execute_reply(
+            BuiltinToolRuntimeContext(Mock(), delivery.runtime),
+            {"chat_anlyze": "回答问题", "msg_id": "incoming"},
+            call_id="reply", target_message=delivery.target,
+        )
+
+    delivery.send.side_effect = reject
+    for count in range(1, 4):
+        result = await attempt()
+        assert not result.success and state.failures == count
+        assert bool(result.metadata.get("pause_execution")) == (count == 3)
+    now.return_value += 59
+    state.offer_probe()
+    assert state.blocked
+    assert not (await attempt()).success
+    assert delivery.generate.await_count == delivery.send.await_count == 3
+    now.return_value += 1
+    state.offer_probe()
+    assert not state.blocked
+    if probe_succeeds:
+        delivery.send.side_effect = None
+    result = await attempt()
+    assert result.success == probe_succeeds
+    assert delivery.send.await_count == 4
+    if probe_succeeds:
+        assert not state.blocked and state.delay == state.failures == 0
+        assert not state.record_failure()
+    else:
+        state.offer_probe()
+        assert state.blocked and state.failures == 3
+        now.return_value += 60
+        assert not state.blocked
+        assert not (await attempt()).success
+        assert state.delay == 240
 
 
 @pytest.mark.asyncio

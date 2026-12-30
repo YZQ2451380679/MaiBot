@@ -168,7 +168,10 @@ class WeixinClawbotPlugin(MaiBotPlugin):
         c = self.connection(slot)
         if message.get("account_id") != c.store.state["account_id"]:
             raise ValueError("出站消息与微信账号归属不一致")
-        return await c.send_to_platform(message)
+        try:
+            return await c.send_to_platform(message)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc), "metadata": {"delivery_attempted": False}}
 
 
 def make_gateway(slot: int):

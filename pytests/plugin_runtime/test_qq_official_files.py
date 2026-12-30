@@ -189,7 +189,7 @@ async def test_gateway_does_not_upload_or_send_after_download_failure():
     plugin._api_post = AsyncMock()
     payload = {"name": "sample.txt", "file_ref": "ref", "url": "http://localhost/ticket", "size": 5}
     result = await plugin.handle_qq_official_gateway(message([{"type": "file", "data": payload}], False))
-    assert result == {"success": False, "error": "下载不完整"}
+    assert result == {"success": False, "error": "下载不完整", "metadata": {"delivery_attempted": False}}
     plugin._upload_media.assert_not_awaited()
     plugin._api_post.assert_not_awaited()
 

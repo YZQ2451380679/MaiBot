@@ -106,6 +106,7 @@ class PluginPlatformDriver(PlatformIODriver):
                 driver_id=self.driver_id,
                 driver_kind=self.descriptor.kind,
                 error="当前消息网关仅支持接收，不支持发送",
+                metadata={"delivery_attempted": False},
             )
 
         from src.plugin_runtime.host.message_utils import PluginMessageUtils
@@ -119,6 +120,7 @@ class PluginPlatformDriver(PlatformIODriver):
                 driver_id=self.driver_id,
                 driver_kind=self.descriptor.kind,
                 error="插件消息网关驱动缺少 plugin_id",
+                metadata={"delivery_attempted": False},
             )
 
         if _message_has_binary_media(message):

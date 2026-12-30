@@ -123,6 +123,8 @@ async def test_oversized_message_does_not_poison_polling(plugin):
 async def test_send_uses_recipient_not_bot_and_requires_context(plugin):
     with pytest.raises(ValueError, match="会话凭证"):
         await plugin.send_to_platform(outgoing())
+    result = await plugin.owner.send_for_slot(0, outgoing())
+    assert not result["success"] and result["metadata"]["delivery_attempted"] is False
     plugin.client.send.assert_not_awaited()
     plugin.store.state["contexts"]["user"] = "ctx"
     result = await plugin.send_to_platform(outgoing())
@@ -143,6 +145,14 @@ async def test_send_timeout_not_retried(plugin):
     with pytest.raises(RuntimeError, match="结果不确定"):
         await plugin.send_to_platform(outgoing())
     plugin.client.send.assert_awaited_once()
+
+
+async def test_partial_delivery_reports_confirmed_segment(plugin):
+    plugin.store.state["contexts"]["user"] = "ctx"
+    plugin.client.send.side_effect = [None, asyncio.TimeoutError()]
+    result = await plugin.send_to_platform(outgoing([{"type": "text", "data": "a"}, {"type": "text", "data": "b"}]))
+    assert not result["success"] and result["metadata"]["partial_delivery"]
+    assert plugin.client.send.await_count == 2
 
 
 async def test_session_expiration_clears_persisted_account(plugin, monkeypatch):

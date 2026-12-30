@@ -61,6 +61,7 @@ from src.maisaka.builtin_tool import (
     is_builtin_tool_in_action_stage,
 )
 from .chat_loop_service import ChatResponse
+from .delivery_cooldown import cooldown_for, delivery_blocked
 from .mode_policy import build_consecutive_wait_reminders
 from .reply_supplement import ReplySupplement, generate_reply_supplement
 from .tool_result_condenser import condense_tool_result, should_condense_tool_result
@@ -972,7 +973,7 @@ class MaisakaReasoningEngine:
         if pause_tool_name == "wait":
             return CycleEnd("tool_pause:wait", "Planner 调用 wait，本轮暂停并在等待结束后继续判断。")
         if pause_tool_name == "reply":
-            return CycleEnd("reply_delivery_blocked", "平台拒绝发送回复，结束当前回合，等待新消息。")
+            return CycleEnd("reply_delivery_blocked", "回复投递受限，结束当前回合，等待新消息。")
         if pause_tool_name == "reply:wait:end":
             return CycleEnd("planner_no_tool_end", "回复已发送，after_reply=wait 未指定时间，结束本轮思考。")
         if pause_tool_name == "reply:wait":
@@ -1038,7 +1039,8 @@ class MaisakaReasoningEngine:
         )
         proactive_triggered = proactive_triggered or screen_trigger is not None
         silence_triggered = self._runtime._message_turn_scheduler.consume_silence_trigger()
-        silent_reply_frequency = self._runtime._is_reply_frequency_silent()
+        cooling = delivery_blocked(self._runtime)
+        silent_reply_frequency = self._runtime._is_reply_frequency_silent() or cooling
 
         # 定时信号入队后，最后一轮可能才完成记账。
         timeout_triggered = timeout_triggered and self._runtime._message_turn_scheduler.allows_timed_wakeup
@@ -1070,7 +1072,7 @@ class MaisakaReasoningEngine:
                 logger.debug(f"{self._runtime.log_prefix} 当前仍处于 wait 状态，忽略消息触发并继续等待超时")
                 return TurnStartContext([], None, False, False, silent_reply_frequency)
 
-        if self._runtime._has_pending_messages():
+        if self._runtime._has_pending_messages() and not cooling:
             # 消息、timeout、主动任务都可能带走消息缓存，不能绕过当前批次的防抖等待。
             await self._runtime._wait_for_message_quiet_period()
         if message_triggered:
@@ -1363,6 +1365,8 @@ class MaisakaReasoningEngine:
                             self._runtime._update_stage_status("等待", "等待后继续思考")
                         else:
                             self._runtime._update_stage_status("空闲", "本轮处理结束")
+                    if cooldown := cooldown_for(self._runtime):
+                        cooldown.probe_pending = False
                     self._runtime._message_turn_scheduler.finish_planner_turn()
         except asyncio.CancelledError:
             self._runtime._log_internal_loop_cancelled()
@@ -1388,7 +1392,7 @@ class MaisakaReasoningEngine:
         timeout_triggered: bool,
         proactive_triggered: bool,
     ) -> None:
-        """群聊频率为 0 或私聊暂停时只消费消息和维护历史，不进入 Planner。"""
+        """频率静默、暂停或投递冷却时只消费消息和维护历史，不进入 Planner。"""
 
         self._runtime._clear_forced_turn_state()
         if proactive_triggered:
@@ -1400,7 +1404,11 @@ class MaisakaReasoningEngine:
             enable_compaction=False,
         )
         self._runtime._enter_stop_state()
-        silent_reason = self._runtime.scene.silent_reason
+        if delivery_blocked(self._runtime):
+            self._runtime._message_turn_scheduler.suppress_current_silence_check()
+            silent_reason = "发送失败冷却中"
+        else:
+            silent_reason = self._runtime.scene.silent_reason
         if self._runtime._running:
             self._runtime._update_stage_status("空闲", f"{silent_reason}，已静默接收消息")
 

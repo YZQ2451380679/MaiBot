@@ -729,6 +729,51 @@ class ChatReplyTimingConfig(ConfigBase):
     )
     """开启后，被 @ 时会尽量回复。"""
 
+    delivery_cooldown_enabled: bool = Field(
+        default=False,
+        json_schema_extra={
+            "label": {"zh_CN": "连续发送失败冷却", "en_US": "Delivery cooldown", "ja_JP": "連続送信失敗時のクールダウン"},
+            "x-widget": "switch",
+            "x-chat-settings": {"scope": "common", "row": 90},
+        },
+    )
+    """按会话暂停回复，继续接收消息。冷却至少 120 秒时，过半后允许一次 @ 试探。"""
+
+    delivery_failure_threshold: int = Field(
+        default=3, ge=1,
+        json_schema_extra={
+            "label": {"zh_CN": "连续失败次数", "en_US": "Consecutive failures", "ja_JP": "連続失敗回数"},
+            "x-depends-on": "delivery_cooldown_enabled",
+            "x-chat-settings": {"scope": "common", "row": 100},
+        },
+    )
+    """首次进入冷却所需的连续投递失败次数。成功后清零，一小时无新失败时过期。"""
+
+    delivery_cooldown_initial_seconds: int = Field(
+        default=30, ge=1,
+        json_schema_extra={
+            "label": {"zh_CN": "初始冷却秒数", "en_US": "Initial cooldown (s)", "ja_JP": "初回クールダウン（秒）"},
+            "x-depends-on": "delivery_cooldown_enabled",
+            "x-chat-settings": {"scope": "common", "row": 110},
+        },
+    )
+    """冷却到期不主动重试，下一次投递仍失败时冷却时间翻倍。"""
+
+    delivery_cooldown_max_seconds: int = Field(
+        default=300, ge=1, le=3600,
+        json_schema_extra={
+            "label": {"zh_CN": "最大冷却秒数", "en_US": "Maximum cooldown (s)", "ja_JP": "最長クールダウン（秒）"},
+            "x-depends-on": "delivery_cooldown_enabled",
+            "x-chat-settings": {"scope": "common", "row": 120},
+        },
+    )
+    """每次冷却的时长上限，不得小于初始冷却时间。"""
+
+    def model_post_init(self, context: Any = None) -> None:
+        super().model_post_init(context)
+        if self.delivery_cooldown_initial_seconds > self.delivery_cooldown_max_seconds:
+            raise ValueError("初始冷却时间不能超过最大冷却时间")
+
     talk_rule_groups: TalkRuleGroups = Field(
         default_factory=TalkRuleGroups,
         json_schema_extra={

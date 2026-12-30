@@ -31,6 +31,7 @@ from src.maisaka.context.message_adapter import build_visible_text_from_sequence
 from src.maisaka.context.message_id_alias import to_display_message_id
 from src.maisaka.context.messages import InternalContextMessage, LLMContextMessage, SessionBackedMessage
 from src.maisaka.context.planner_messages import extract_quote_ids_from_message_sequence
+from src.maisaka.delivery_cooldown import cooldown_for, counts_as_failure
 from src.maisaka.quote import decide_quote
 from src.maisaka.scenes.factory import get_scene
 from src.platform_io import DeliveryBatch
@@ -492,6 +493,10 @@ async def execute_reply(
     supplement_target_ids: Optional[AbstractSet[str]] = None,
 ) -> ToolExecutionResult:
     """持有本轮附件任务，失败或取消时回收，禁止任务越过本轮回复。"""
+    cooldown = cooldown_for(tool_ctx.runtime)
+    if cooldown and cooldown.blocked:
+        return tool_ctx.build_failure_result("reply", "当前会话发送失败冷却中，本次回复未执行。")
+    probing = cooldown is not None and cooldown.take_probe()
     stream = tool_ctx.runtime.chat_stream
     # 与发送链路使用同一身份解析；有歧义时在生成正文及补充内容前暴露错误。
     bot_user_id = await asyncio.to_thread(get_bot_account, stream.platform, stream.account_id)
@@ -518,12 +523,21 @@ async def execute_reply(
         return attachment_task
 
     try:
-        return await _execute_reply(
+        result = await _execute_reply(
             tool_ctx, arguments, call_id=call_id, bot_user_id=bot_user_id, target_message=target_message,
             supplement_runner=resolve_supplement if task is not None else None,
             supplement_target_ids=supplement_target_ids,
             start_attachment_resolution=start_attachment_resolution,
         )
+        # 一次 reply 可拆为多段、每段可有多条路由，汇总后只记一次。
+        if cooldown and not result.metadata.get("partial_delivery"):
+            if result.success:
+                cooldown.reset()
+            elif result.metadata.get("delivery_failed") and not probing and cooldown.record_failure():
+                result.metadata["pause_execution"] = True
+        if probing and not result.success:
+            result.metadata["pause_execution"] = True
+        return result
     finally:
         tasks = [pending for pending in (task, attachment_task) if pending is not None]
         for pending in tasks:
@@ -960,10 +974,13 @@ async def _execute_reply(
 
     def record_delivery_failure(batch: DeliveryBatch) -> None:
         nonlocal blocked_reason, partial_delivery
+        if cooldown_for(tool_ctx.runtime) and counts_as_failure(batch):
+            reply_metadata["delivery_failed"] = True
         # 发送服务仅在没有路由成功时回调。取首个已知拒绝原因，同时保留任一路由的部分送达。
         for receipt in batch.receipts:
             if receipt.metadata.get("partial_delivery") is True:
                 partial_delivery = True
+                reply_metadata["partial_delivery"] = True
             reason = receipt.metadata.get("failure_reason")
             if not blocked_reason and isinstance(reason, str) and reason in _BLOCKED_DELIVERY_REASONS:
                 blocked_reason = reason
@@ -1088,6 +1105,8 @@ async def _execute_reply(
     if label_only_reply and send_results and all(receipt["success"] for receipt in send_results):
         primary_sent = True
 
+    if delivered_segments and any(not item["success"] for item in send_results):
+        reply_metadata["partial_delivery"] = True
     # 前段已送达时，后续分段的明确拒绝仍需结束当前回合。
     if blocked_reason or not primary_sent:
         content: Dict[str, Any] = {
