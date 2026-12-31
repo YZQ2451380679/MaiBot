@@ -9,6 +9,7 @@ from src.chat.message_receive.chat_manager import BotChatSession, chat_manager
 from src.chat.message_receive.message import SessionMessage
 from src.common.data_models.mai_message_data_model import GroupInfo, MessageInfo, UserInfo
 from src.common.data_models.message_component_data_model import MessageSequence, TextComponent
+from src.maisaka.delivery_cooldown import counts_as_failure
 from src.platform_io import (
     DeliveryReceipt,
     DeliveryStatus,
@@ -23,6 +24,7 @@ from src.platform_io import manager as platform_io_manager_module
 from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.drivers.legacy_driver import LegacyPlatformDriver
 from src.platform_io.drivers.plugin_driver import PluginPlatformDriver
+from src.plugin_runtime.host.message_utils import PluginMessageUtils
 from src.plugin_runtime.protocol.envelope import Envelope, InvokeResultPayload, MessageType
 from src.services import send_service
 
@@ -376,6 +378,53 @@ async def test_resolve_drivers_prefers_unique_plugin_over_legacy_and_blocks_ambi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["plugin", "file", "legacy", "api", "webui"])
+async def test_outbound_preparation_failure_does_not_count_as_delivery(
+    stage: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.chat.message_receive import uni_message_sender
+
+    broker = PlatformIOManager()
+    route = RouteKey("qq")
+    message = _build_proactive_group_message()
+    error = ValueError("消息准备失败")
+    send = AsyncMock()
+    driver: PlatformIODriver
+    if stage in ("plugin", "file"):
+        driver = PluginPlatformDriver(
+            "gateway", "qq", Mock(invoke_message_gateway=send), "send", supports_send=True, plugin_id="demo"
+        )
+        encode = Mock(side_effect=error)
+        if stage == "file":
+            encode = Mock(return_value={"raw_message": [{"type": "file", "data": {"file_ref": "ref"}}]})
+            monkeypatch.setattr("src.files.service.get_file_service", lambda: Mock(ensure=AsyncMock(side_effect=error)))
+        monkeypatch.setattr(PluginMessageUtils, "_session_message_to_dict", encode)
+    else:
+        driver = LegacyPlatformDriver("legacy.send.qq", "qq")
+        if stage == "webui":
+            monkeypatch.setattr(
+                uni_message_sender, "get_webui_chat_broadcaster", lambda: (Mock(broadcast_to_group=send), "qq")
+            )
+            monkeypatch.setattr(uni_message_sender, "serialize_message_sequence", Mock(side_effect=error))
+        elif stage == "api":
+            monkeypatch.setattr(SessionMessage, "to_maim_message", AsyncMock())
+            monkeypatch.setattr(uni_message_sender, "get_global_api", Mock(side_effect=error))
+        else:
+            monkeypatch.setattr(uni_message_sender, "get_global_api", lambda: Mock(send_message=send))
+            monkeypatch.setattr(SessionMessage, "to_maim_message", AsyncMock(side_effect=error))
+    broker.register_driver(driver)
+    broker.bind_send_route(RouteBinding(route, driver.driver_id, driver.descriptor.kind))
+    monkeypatch.setattr(broker, "evaluate_target_policy", AsyncMock(return_value=SimpleNamespace(allowed=True)))
+    batch = await broker.send_message(message, route)
+    send.assert_not_awaited()
+    (receipt,) = batch.receipts
+    assert receipt.status == DeliveryStatus.FAILED and receipt.error == "ValueError: 消息准备失败"
+    assert receipt.metadata["delivery_attempted"] is False
+    assert not counts_as_failure(batch)
+
+
+@pytest.mark.asyncio
 async def test_driver_exceptions_propagate_and_manager_logs_stack_with_class_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -408,6 +457,7 @@ async def test_driver_exceptions_propagate_and_manager_logs_stack_with_class_nam
     assert not batch.has_success
     assert batch.receipts[0].status == DeliveryStatus.FAILED
     assert batch.receipts[0].error == "TimeoutError"
+    assert counts_as_failure(batch)
     logged.assert_called_once()
 
 

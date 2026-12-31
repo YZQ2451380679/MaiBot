@@ -7,6 +7,7 @@ import traceback
 from src.chat.utils.utils import truncate_message
 from src.common.logger import get_logger
 from src.common.message_server.api import get_global_api
+from src.platform_io.drivers.base import preparing_delivery
 from src.webui.routers.chat import get_webui_chat_broadcaster
 from src.webui.routers.chat.serializers import serialize_message_sequence
 
@@ -59,7 +60,8 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
             from src.config.config import global_config
 
             # 解析消息段，获取富文本内容
-            message_segments = await asyncio.to_thread(serialize_message_sequence, message.raw_message)
+            with preparing_delivery():
+                message_segments = await asyncio.to_thread(serialize_message_sequence, message.raw_message)
 
             # 判断消息类型
             # 如果只有一个文本段，使用简单的 text 类型
@@ -187,9 +189,12 @@ async def send_prepared_message_to_platform(message: SessionMessage, show_log: b
                 raise legacy_exception
             return False
 
-        message_base = await message.to_maim_message()
+        with preparing_delivery():
+            message_base = await message.to_maim_message()
         try:
-            send_result = await get_global_api().send_message(message_base)
+            with preparing_delivery():
+                api = get_global_api()
+            send_result = await api.send_message(message_base)
             if send_result:
                 if show_log:
                     logger.info(f"已将消息  '{message_preview}'  发往平台'{message.platform}'")

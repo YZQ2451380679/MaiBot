@@ -8,7 +8,7 @@ import asyncio
 
 from src.common.logger import get_logger
 from src.core.local_operator import LOCAL_PLATFORM_BOT_IDS
-from src.platform_io.drivers.base import PlatformIODriver
+from src.platform_io.drivers.base import DeliveryPreparationError, PlatformIODriver
 
 from .adapter_policy import AdapterIdentity, AdapterPolicyResult, get_adapter_policy_manager
 from .dedupe import InboundDelivery, MessageDeduplicator, current_delivery
@@ -778,8 +778,9 @@ class PlatformIOManager:
                     f"Platform IO 驱动发送消息异常: driver={driver.driver_id} "
                     f"route={route_key} message_id={message.message_id}"
                 )
-                detail = str(exc).strip()
-                error_text = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+                error = exc.original if isinstance(exc, DeliveryPreparationError) else exc
+                detail = str(error).strip()
+                error_text = f"{type(error).__name__}: {detail}" if detail else type(error).__name__
                 receipt = DeliveryReceipt(
                     internal_message_id=message.message_id,
                     route_key=route_key,
@@ -787,6 +788,7 @@ class PlatformIOManager:
                     driver_id=driver.driver_id,
                     driver_kind=driver.descriptor.kind,
                     error=error_text,
+                    metadata={"delivery_attempted": False} if isinstance(exc, DeliveryPreparationError) else {},
                 )
             finally:
                 self._in_flight_sends.discard(send_key)

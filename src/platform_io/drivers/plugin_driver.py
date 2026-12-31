@@ -4,9 +4,10 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import asyncio
 
-from src.platform_io.drivers.base import PlatformIODriver
 from src.platform_io.types import DeliveryReceipt, DeliveryStatus, DriverDescriptor, DriverKind, RouteKey
 from src.plugin_runtime.host.component_timeout import resolve_component_rpc_timeout_ms
+
+from .base import PlatformIODriver, preparing_delivery
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
@@ -123,24 +124,25 @@ class PluginPlatformDriver(PlatformIODriver):
                 metadata={"delivery_attempted": False},
             )
 
-        if _message_has_binary_media(message):
-            message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
-        else:
-            message_dict = PluginMessageUtils._session_message_to_dict(message)
-        from src.files.service import disk_call, get_file_service
+        with preparing_delivery():
+            if _message_has_binary_media(message):
+                message_dict = await asyncio.to_thread(PluginMessageUtils._session_message_to_dict, message)
+            else:
+                message_dict = PluginMessageUtils._session_message_to_dict(message)
+            from src.files.service import disk_call, get_file_service
 
-        pending_segments = list(message_dict.get("raw_message", []))
-        while pending_segments:
-            segment = pending_segments.pop()
-            if segment.get("type") == "forward" and isinstance(segment.get("data"), list):
-                for node in segment["data"]:
-                    pending_segments.extend(node.get("content", []))
-            if segment.get("type") == "file" and isinstance(segment.get("data"), dict):
-                data = segment["data"]
-                if data.get("file_ref"):
-                    service = get_file_service()
-                    await service.ensure(data["file_ref"], message.session_id)
-                    data["url"] = await disk_call(service.download_url, data["file_ref"], message.session_id)
+            pending_segments = list(message_dict.get("raw_message", []))
+            while pending_segments:
+                segment = pending_segments.pop()
+                if segment.get("type") == "forward" and isinstance(segment.get("data"), list):
+                    for node in segment["data"]:
+                        pending_segments.extend(node.get("content", []))
+                if segment.get("type") == "file" and isinstance(segment.get("data"), dict):
+                    data = segment["data"]
+                    if data.get("file_ref"):
+                        service = get_file_service()
+                        await service.ensure(data["file_ref"], message.session_id)
+                        data["url"] = await disk_call(service.download_url, data["file_ref"], message.session_id)
         response = await self._supervisor.invoke_message_gateway(
             plugin_id=plugin_id,
             component_name=self._component_name,

@@ -1,12 +1,30 @@
 """定义 Platform IO 传输驱动的基础抽象协议。"""
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, Dict, Iterator, Optional
 
 from src.platform_io.types import DeliveryReceipt, DriverDescriptor, RouteKey
 
 if TYPE_CHECKING:
     from src.chat.message_receive.message import SessionMessage
+
+
+class DeliveryPreparationError(Exception):
+    """驱动准备消息时失败，尚未调用发送接口。"""
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
+@contextmanager
+def preparing_delivery() -> Iterator[None]:
+    """标明发送前的本地处理范围，保留原始异常供 Broker 记录。"""
+    try:
+        yield
+    except Exception as exc:
+        raise DeliveryPreparationError(exc) from exc
 
 
 class PlatformIODriver(ABC):
