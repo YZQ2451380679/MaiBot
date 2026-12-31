@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, Mock
 
+import asyncio
 import pytest
 
 from src.chat.message_receive.chat_manager import BotChatSession
@@ -196,6 +197,77 @@ async def test_probe_is_not_a_timer_wakeup(clock: Mock, monkeypatch: pytest.Monk
     clock.return_value += 60
     assert chat._message_turn_scheduler.allows_timed_wakeup
     assert not chat.delivery_cooldown.take_probe()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiting_sid", ["A", "B"])
+@pytest.mark.parametrize("all_cooling", [True, False])
+async def test_focus_wait_depends_on_group_not_waiting_session(
+    clock: Mock, monkeypatch: pytest.MonkeyPatch, waiting_sid: str, all_cooling: bool
+) -> None:
+    group = FocusGroupRuntime("cooldown")
+    monkeypatch.setattr(group, "is_member_valid", lambda member: member._running)
+    monkeypatch.setattr(group, "_ensure_worker", Mock())
+    monkeypatch.setattr(group, "_schedule_checkpoint", Mock())
+    monkeypatch.setattr(group, "checkpoint", AsyncMock())
+    monkeypatch.setattr(group, "publish_monitor_session", AsyncMock())
+    monkeypatch.setattr(global_config.chat.reply_timing, "delivery_cooldown_initial_seconds", 120)
+    for sid in ("A", "B"):
+        member = _chat(monkeypatch, sid)
+        member._focus_group = group
+        group.members[sid] = member
+        if sid == "A" or all_cooling:
+            for _ in range(3):
+                member.delivery_cooldown.record_failure()
+    clock.return_value += 60
+    # 新 @ 只放行 A 的本次试探，不给整组增加定时唤醒资格。
+    await group.members["A"].register_message(_message("probe"))
+    assert group._take_pending_inputs()
+    result = ToolExecutionResult("wait", success=True, metadata={"wait_seconds": 1})
+    group._apply_wait_control(result, waiting_sid)
+    assert result.metadata["pause_execution"]
+    if all_cooling:
+        assert result.metadata["wait_seconds"] is None
+        assert "冷却" in result.get_history_content()
+        assert group._consecutive_waits == 0
+    else:
+        assert group._wait_session_id == waiting_sid and group._wait_until is not None
+        assert group._consecutive_waits == 1
+        # 唯一未冷却的 B 离开后，既不能留着计时器，也不能生成等待结束事件。
+        await group.remove_member("B", clear_context=False)
+    assert group._wait_until is None and group._wait_session_id is None
+    assert not group._pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cooling", [True, False])
+async def test_focus_timer_rechecks_cooldown_on_expiry(
+    clock: Mock, monkeypatch: pytest.MonkeyPatch, cooling: bool
+) -> None:
+    group = FocusGroupRuntime("cooldown")
+    chat = _chat(monkeypatch, "A")
+    chat._focus_group = group
+    group.members["A"] = chat
+    idle = asyncio.Event()
+    monkeypatch.setattr(group, "is_member_valid", lambda member: True)
+    monkeypatch.setattr(group, "_set_stage", Mock())
+    monkeypatch.setattr(group, "_publish_monitor_stage", lambda *_: idle.set())
+    monkeypatch.setattr(group, "checkpoint", AsyncMock())
+    # 模拟 Planner 消费本次等待结束事件，不在恢复队列中留下未确认的进度。
+    run_turn = AsyncMock(side_effect=group._pending.clear)
+    monkeypatch.setattr(group, "_run_turn", run_turn)
+    group._apply_wait_control(ToolExecutionResult("wait", success=True, metadata={"wait_seconds": 0}), "A")
+    assert group._wait_until is not None
+    if cooling:
+        for _ in range(3):
+            chat.delivery_cooldown.record_failure()
+    group._ensure_worker()
+    try:
+        await asyncio.wait_for(idle.wait(), timeout=2)
+        assert group._wait_until is None and group._wait_session_id is None
+        assert run_turn.await_count == (0 if cooling else 1)
+    finally:
+        await group._cancel_worker()
 
 
 @pytest.mark.asyncio

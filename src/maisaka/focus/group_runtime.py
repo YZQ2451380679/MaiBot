@@ -312,7 +312,10 @@ class FocusGroupRuntime:
             self.entries = [entry for entry in self.entries if session_id not in entry.session_ids]
             self._considered.pop(session_id, None)
             self._seen = OrderedDict((key, None) for key in self._seen if not key.startswith(session_id + "\0"))
-        if self._wait_session_id == session_id:
+        if self._wait_until is not None and self._all_members_cooling():
+            # 最后一个能正常回复的成员退出时，不用等待结束事件唤醒剩余成员。
+            self._cancel_cooling_wait()
+        elif self._wait_session_id == session_id:
             self._finish_wait("发起等待的聊天已退出共享组")
         await self.checkpoint()
         if self.members:
@@ -640,12 +643,27 @@ class FocusGroupRuntime:
             return
         self._apply_wait_control(result, session_id)
 
+    def _all_members_cooling(self) -> bool:
+        """等待属于整组。一次 @ 试探不会解除成员的定时唤醒限制。"""
+        return global_config.chat.reply_timing.delivery_cooldown_enabled and all(
+            member.delivery_cooldown.active for member in self.members.values() if self.is_member_valid(member)
+        )
+
+    def _cancel_cooling_wait(self) -> None:
+        self._wait_until = None
+        self._wait_session_id = None
+        self._consecutive_waits = 0
+
     def _apply_wait_control(self, result: ToolExecutionResult, session_id: str) -> None:
         """将显式 wait 和回复后的暂停统一应用到整个共享组。"""
         if not result.success:
             return
         seconds = result.metadata["wait_seconds"]
-        if seconds is not None:
+        if seconds is not None and self._all_members_cooling():
+            self._cancel_cooling_wait()
+            result.metadata["wait_seconds"] = None
+            content = "共享组所有会话均在发送冷却中，本轮结束，未登记定时唤醒。"
+        elif seconds is not None:
             self._consecutive_waits += 1
             self._wait_until = time.time() + seconds
             self._wait_session_id = session_id
@@ -705,7 +723,11 @@ class FocusGroupRuntime:
                     try:
                         await asyncio.wait_for(self._event.wait(), timeout=remaining)
                     except asyncio.TimeoutError:
-                        self._finish_wait("等待到期")
+                        if self._all_members_cooling():
+                            self._cancel_cooling_wait()
+                            await self.checkpoint()
+                        else:
+                            self._finish_wait("等待到期")
                     continue
                 restored_pending = any(
                     sequence > self._considered.get(sid, 0)
